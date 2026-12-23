@@ -4,3 +4,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # One PR for all actions: separate PRs edit neighbouring lines and conflict with each other.
+    groups:
+      actions:
+        patterns: ["*"]
+  # Base image (alpine) in the Dockerfile
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

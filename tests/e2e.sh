@@ -28,7 +28,14 @@ PRIV="$(printf '%s\n' "$keys" | awk -F': ' 'NR == 1 { print $2 }')"
 PUB="$(printf '%s\n' "$keys" | awk -F': ' 'NR == 2 { print $2 }')"
 [ -n "$PRIV" ] && [ -n "$PUB" ] || fail "cannot parse 'xray x25519' output"
 
-# ---- throwaway server: REALITY+Vision on 4443, REALITY+XHTTP on 8443 ----
+# ---- self-signed certificate for the security=tls links (accepted by its SHA-256 only) ----
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=e2e.test \
+  -addext subjectAltName=DNS:e2e.test -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
+chmod 644 "$WORK/tls.key"
+PCS="$(openssl x509 -in "$WORK/tls.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+tls='"tlsSettings": { "certificates": [ { "certificateFile": "/tls.crt", "keyFile": "/tls.key" } ] }'
+
+# ---- throwaway server: REALITY+Vision 4443, REALITY+XHTTP 8443, TLS+Vision 5443, TLS+XHTTP 6443 ----
 reality="\"realitySettings\": { \"target\": \"www.microsoft.com:443\", \"serverNames\": [\"www.microsoft.com\"], \"privateKey\": \"$PRIV\", \"shortIds\": [\"\", \"ab12\"] }"
 cat > "$WORK/server.json" <<EOF
 {
@@ -39,7 +46,13 @@ cat > "$WORK/server.json" <<EOF
       "streamSettings": { "network": "tcp", "security": "reality", $reality } },
     { "port": 8443, "protocol": "vless",
       "settings": { "clients": [ { "id": "$UUID", "email": "e2e-xhttp" } ], "decryption": "none" },
-      "streamSettings": { "network": "xhttp", "xhttpSettings": { "path": "/e2e" }, "security": "reality", $reality } }
+      "streamSettings": { "network": "xhttp", "xhttpSettings": { "path": "/e2e" }, "security": "reality", $reality } },
+    { "port": 5443, "protocol": "vless",
+      "settings": { "clients": [ { "id": "$UUID", "flow": "xtls-rprx-vision", "email": "e2e-tls-vision" } ], "decryption": "none" },
+      "streamSettings": { "network": "tcp", "security": "tls", $tls } },
+    { "port": 6443, "protocol": "vless",
+      "settings": { "clients": [ { "id": "$UUID", "email": "e2e-tls-xhttp" } ], "decryption": "none" },
+      "streamSettings": { "network": "xhttp", "xhttpSettings": { "path": "/e2e" }, "security": "tls", $tls } }
   ],
   "outbounds": [ { "protocol": "freedom" } ]
 }
@@ -47,12 +60,15 @@ EOF
 chmod 644 "$WORK/server.json"
 
 docker network create "$NET" >/dev/null
-# Also published on the runner's loopback for the host-network-mode client (step 5).
+# Also published on the runner's loopback for the host-network-mode client (step 7).
 docker run -d --name v2h-srv --network "$NET" -p 127.0.0.1:4443:4443 -v "$WORK/server.json:/srv.json:ro" \
+  -v "$WORK/tls.crt:/tls.crt:ro" -v "$WORK/tls.key:/tls.key:ro" \
   --entrypoint Xray "$IMAGE" run -config /srv.json >/dev/null
 
 VISION="vless://$UUID@v2h-srv:4443?security=reality&encryption=none&pbk=$PUB&fp=chrome&sni=www.microsoft.com&sid=ab12&flow=xtls-rprx-vision#vision"
 XHTTP="vless://$UUID@v2h-srv:8443?security=reality&encryption=none&type=xhttp&path=%2Fe2e&mode=auto&pbk=$PUB&fp=chrome&sni=www.microsoft.com&sid=#xhttp"
+TLSVISION="vless://$UUID@v2h-srv:5443?security=tls&sni=e2e.test&flow=xtls-rprx-vision"
+TLSXHTTP="vless://$UUID@v2h-srv:6443?security=tls&sni=e2e.test&type=xhttp&path=%2Fe2e&alpn=h2"
 DEADLINK="vless://$UUID@$DEAD:443?security=reality&pbk=$PUB&sni=www.microsoft.com&sid=ab12#dead"
 
 # start_client "LINKS" [docker run args...]
@@ -130,7 +146,34 @@ start_client "$DEADLINK"
 sleep 3
 health 1
 
-echo "# 5. host network mode: UDP through SOCKS5 (what e.g. Telegram calls need)"
+echo "# 5. security=tls: Vision and XHTTP, link from VLESS_LINK"
+start_client "# no link here" -e "VLESS_LINK=$TLSVISION&pcs=$PCS"
+wait_ok "TLS+Vision with a pinned certificate" --proxy http://127.0.0.1:19000
+server_saw e2e-tls-vision
+health 0
+start_client "$TLSXHTTP&pcs=$PCS"
+wait_ok "TLS+XHTTP with a pinned certificate" --proxy http://127.0.0.1:19000
+server_saw e2e-tls-xhttp
+start_client "$TLSVISION"
+sleep 3
+health 1
+echo "ok   - self-signed certificate without pcs is refused"
+
+echo "# 6. DIRECT: listed sites bypass a dead tunnel, everything else and the healthcheck do not"
+start_client "$DEADLINK" -e DIRECT=github.com,geosite:google
+sleep 3
+for px in "--proxy http://127.0.0.1:19000" "--socks5-hostname 127.0.0.1:11080" "--socks5 127.0.0.1:11080"; do
+  # shellcheck disable=SC2086
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 $px https://github.com || true)"
+  [ "$code" = 200 ] || fail "DIRECT github.com via $px: got $code"
+  echo "ok   - github.com goes direct (${px%% *})"
+done
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --proxy http://127.0.0.1:19000 https://example.com || true)"
+[ "$code" != 200 ] || fail "example.com bypassed the tunnel"
+echo "ok   - a site that is not listed does not go direct"
+health 1   # www.gstatic.com is in geosite:google, but the probe stays in the tunnel
+
+echo "# 7. host network mode: UDP through SOCKS5 (what e.g. Telegram calls need)"
 docker rm -f v2h-cli >/dev/null 2>&1 || true
 printf '%s\n' "${VISION/@v2h-srv:4443/@127.0.0.1:4443}" > "$WORK/vless.conf"
 host_client() {

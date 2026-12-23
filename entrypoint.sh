@@ -8,6 +8,9 @@ CFG="${XRAY_CONFIG:-/tmp/config.json}"
 XRAY_BIN="${XRAY_BIN:-/usr/local/bin/Xray}"
 
 # Runtime options (see README):
+#   VLESS_LINK         vless:// link(s), separated by spaces or newlines; used instead of vless.conf.
+#   DIRECT             destinations that bypass the tunnel (comma/space separated): example.com,
+#                      geosite:NAME, geoip:NAME, an IP or CIDR, full:HOST, keyword:TEXT. Default: none.
 #   LOG_LEVEL          Xray error-log level: debug|info|warning|error|none (default warning).
 #                      The access log (every visited destination) is written only for debug/info.
 #   PROXY_USER         \ when both are set, the HTTP and SOCKS5 inbounds require this login.
@@ -20,6 +23,8 @@ XRAY_BIN="${XRAY_BIN:-/usr/local/bin/Xray}"
 #   LISTEN_ADDR        address the HTTP/SOCKS5 inbounds listen on (default 0.0.0.0)
 #   HTTP_LISTEN_PORT   HTTP proxy port (default 8080)
 #   SOCKS_LISTEN_PORT  SOCKS5 proxy port (default 1080)
+VLESS_LINK="${VLESS_LINK:-}"
+DIRECT="${DIRECT:-}"
 LOG_LEVEL="${LOG_LEVEL:-warning}"
 PROXY_USER="${PROXY_USER:-}"
 PROXY_PASS="${PROXY_PASS:-}"
@@ -98,6 +103,37 @@ else
   SOCKS_SETTINGS='{ "auth": "noauth", "udp": true }'
 fi
 
+# ---- DIRECT: destinations that bypass the tunnel ----
+# A plain name becomes domain:NAME (the domain and its subdomains; Xray itself would treat it as a
+# substring). The PROBE_URL host always stays in the tunnel, otherwise a direct answer would make a
+# dead tunnel look healthy.
+DIRECT_DOMAINS=""
+DIRECT_IPS=""
+DIRECT_COUNT=0
+set -f
+# Split on commas and whitespace on purpose (globbing is off).
+# shellcheck disable=SC2046
+set -- $(printf '%s' "$DIRECT" | tr ',\r\n\t' '    ')
+set +f
+for d in "$@"; do
+  case "$d" in
+    *[!A-Za-z0-9._:/!@-]*) die "DIRECT: bad entry '$d' (write non-Latin domains in punycode, e.g. xn--p1ai)" ;;
+    geosite:?*|domain:?*|full:?*|keyword:?*) kind=domain ;;
+    geoip:?*) kind=ip ;;
+    *[!0-9./]*)
+      case "$d" in
+        *:*:*) case "$d" in *[!0-9A-Fa-f:./]*) die "DIRECT: bad entry '$d'" ;; esac; kind=ip ;;
+        *[:/!@]*) die "DIRECT: bad entry '$d' (use example.com, geosite:NAME, geoip:NAME, an IP or CIDR)" ;;
+        *) d="${d#.}"; [ -n "$d" ] || die "DIRECT: empty domain"; d="domain:$d"; kind=domain ;;
+      esac ;;
+    *.*.*.*) kind=ip ;;
+    *) die "DIRECT: bad entry '$d'" ;;
+  esac
+  if [ "$kind" = domain ]; then DIRECT_DOMAINS="${DIRECT_DOMAINS:+$DIRECT_DOMAINS, }\"$d\""
+  else DIRECT_IPS="${DIRECT_IPS:+$DIRECT_IPS, }\"$d\""; fi
+  DIRECT_COUNT=$((DIRECT_COUNT + 1))
+done
+
 # ---- parse one vless:// link into the L_* variables ----
 # vless://UUID@HOST:PORT[/]?key=value&...#name ; HOST may be an IPv6 literal in [brackets].
 parse_link() {
@@ -121,6 +157,7 @@ parse_link() {
 
   L_SECURITY=""; L_ENC=""; L_PBK=""; L_SNI=""; L_FP=""; L_SID=""; L_SPX=""; L_PQV=""
   L_FLOW=""; L_TYPE=""; L_PATH=""; L_HOST=""; L_MODE=""; L_EXTRA=""; L_HEADER=""
+  L_ALPN=""; L_ECH=""; L_PCS=""; L_VCN=""; L_INSECURE=""
   old_ifs="$IFS"; IFS='&'
   # Split the query on "&" on purpose (globbing is off).
   set -f
@@ -148,11 +185,16 @@ parse_link() {
       mode) L_MODE="$val" ;;
       extra) L_EXTRA="$val" ;;
       headerType) L_HEADER="$val" ;;
+      alpn) L_ALPN="$val" ;;
+      ech) L_ECH="$val" ;;
+      pcs) L_PCS="$val" ;;
+      vcn) L_VCN="$val" ;;
+      allowInsecure|insecure) L_INSECURE="$val" ;;
     esac
   done
 
   # ---- validation ----
-  has_cntrl "$L_ID$L_SERVER$L_PBK$L_SNI$L_FP$L_SID$L_SPX$L_PQV$L_FLOW$L_PATH$L_HOST$L_MODE$L_ENC$L_EXTRA" &&
+  has_cntrl "$L_ID$L_SERVER$L_PBK$L_SNI$L_FP$L_SID$L_SPX$L_PQV$L_FLOW$L_PATH$L_HOST$L_MODE$L_ENC$L_EXTRA$L_ALPN$L_ECH$L_PCS$L_VCN" &&
     die "link $n: control characters in the link"
   [ -n "$L_ID" ]     || die "link $n: empty USER_ID"
   [ -n "$L_SERVER" ] || die "link $n: empty SERVER"
@@ -161,13 +203,26 @@ parse_link() {
   L_PORT="$(printf '%s' "$L_PORT" | sed 's/^0*//')"   # no octal surprises with a leading 0
   case "$L_PORT" in ?|??|???|????|?????) ;; *) die "link $n: PORT out of range" ;; esac
   [ "$L_PORT" -ge 1 ] && [ "$L_PORT" -le 65535 ] || die "link $n: PORT $L_PORT out of range"
-  case "${L_SECURITY:-reality}" in
-    reality) ;;
-    *) die "link $n: security=$L_SECURITY is not supported (only reality)" ;;
+  L_SECURITY="${L_SECURITY:-reality}"
+  case "$L_SECURITY" in
+    reality)
+      [ -n "$L_PBK" ] || die "link $n: empty PUBKEY (pbk)"
+      [ -n "$L_SNI" ] || die "link $n: empty SNI"
+      # sid may be empty: an empty shortId is valid when the server lists "" in shortIds.
+      ;;
+    tls)
+      [ -n "$L_SNI" ] || L_SNI="$L_SERVER"
+      # Xray-core removed allowInsecure; do not silently turn it into a link that cannot connect.
+      case "$L_INSECURE" in
+        ''|0|false) ;;
+        *) [ -n "$L_PCS$L_VCN" ] ||
+             die "link $n: allowInsecure is not supported by Xray any more; pin the certificate with pcs=SHA256 instead (see README)" ;;
+      esac
+      case "$L_ALPN" in *[!A-Za-z0-9/.,-]*) die "link $n: bad alpn '$L_ALPN'" ;; esac
+      case "$L_PCS" in *[!0-9A-Fa-f:,]*) die "link $n: pcs must be the certificate's SHA-256 in hex" ;; esac
+      ;;
+    *) die "link $n: security=$L_SECURITY is not supported (only reality and tls)" ;;
   esac
-  [ -n "$L_PBK" ] || die "link $n: empty PUBKEY (pbk)"
-  [ -n "$L_SNI" ] || die "link $n: empty SNI"
-  # sid may be empty: an empty shortId is valid when the server lists "" in shortIds.
   case "$L_FLOW" in *[!a-z0-9-]*) die "link $n: bad flow '$L_FLOW'" ;; esac
   [ -n "$L_ENC" ] || L_ENC=none
   [ -n "$L_FP" ]  || L_FP=chrome
@@ -188,8 +243,16 @@ outbound_json() {
   tag="$1"
   user="\"id\": \"$(json_str "$L_ID")\", \"encryption\": \"$(json_str "$L_ENC")\", \"level\": 0"
   [ -z "$L_FLOW" ] || user="$user, \"flow\": \"$L_FLOW\""
-  reality="\"show\": false, \"publicKey\": \"$(json_str "$L_PBK")\", \"shortId\": \"$(json_str "$L_SID")\", \"spiderX\": \"$(json_str "$L_SPX")\", \"fingerprint\": \"$(json_str "$L_FP")\", \"serverName\": \"$(json_str "$L_SNI")\""
-  [ -z "$L_PQV" ] || reality="$reality, \"mldsa65Verify\": \"$(json_str "$L_PQV")\""
+  if [ "$L_SECURITY" = tls ]; then
+    sec="\"serverName\": \"$(json_str "$L_SNI")\", \"fingerprint\": \"$(json_str "$L_FP")\""
+    [ -z "$L_ALPN" ] || sec="$sec, \"alpn\": [ \"$(printf '%s' "$L_ALPN" | sed 's/,/", "/g')\" ]"
+    [ -z "$L_ECH" ]  || sec="$sec, \"echConfigList\": \"$(json_str "$L_ECH")\""
+    [ -z "$L_PCS" ]  || sec="$sec, \"pinnedPeerCertSha256\": \"$L_PCS\""
+    [ -z "$L_VCN" ]  || sec="$sec, \"verifyPeerCertByName\": \"$(json_str "$L_VCN")\""
+  else
+    sec="\"show\": false, \"publicKey\": \"$(json_str "$L_PBK")\", \"shortId\": \"$(json_str "$L_SID")\", \"spiderX\": \"$(json_str "$L_SPX")\", \"fingerprint\": \"$(json_str "$L_FP")\", \"serverName\": \"$(json_str "$L_SNI")\""
+    [ -z "$L_PQV" ] || sec="$sec, \"mldsa65Verify\": \"$(json_str "$L_PQV")\""
+  fi
   xhttp=""
   if [ "$L_TYPE" = xhttp ]; then
     xhttp="\"path\": \"$(json_str "$L_PATH")\""
@@ -207,19 +270,25 @@ outbound_json() {
       },
       "streamSettings": {
         "network": "$L_TYPE",
-        "security": "reality",
-        "realitySettings": { $reality }$xhttp
+        "security": "$L_SECURITY",
+        "${L_SECURITY}Settings": { $sec }$xhttp
       }
     },
 JSON
 }
 
-# ---- read vless.conf: every line that starts with vless:// ----
+# ---- read the links: VLESS_LINK or every line of vless.conf that starts with vless:// ----
 # Other lines (comments, blank lines) are ignored; a "#name" after a link is its display name.
-[ -f "$CONF" ] || die "$CONF not found (mount your vless.conf)"
-[ -r "$CONF" ] || die "$CONF is not readable by the container user (uid $(id -u)); run: chmod 644 vless.conf"
-LINKS="$(tr -d '\r' < "$CONF" | sed -n 's#^[[:space:]]*\(vless://[^[:space:]]*\).*#\1#p')"
-[ -n "$LINKS" ] || die "no vless:// link found in $CONF (put each link on its own line)"
+pick_links() { sed -n 's#^[[:space:]]*\(vless://[^[:space:]]*\).*#\1#p'; }
+if [ -n "$VLESS_LINK" ]; then
+  LINKS="$(printf '%s\n' "$VLESS_LINK" | tr -s '[:space:]' '\n' | pick_links)"
+  [ -n "$LINKS" ] || die "VLESS_LINK is set but has no vless:// link"
+else
+  [ -f "$CONF" ] || die "$CONF not found (mount your vless.conf or set VLESS_LINK)"
+  [ -r "$CONF" ] || die "$CONF is not readable by the container user (uid $(id -u)); run: chmod 644 vless.conf"
+  LINKS="$(tr -d '\r' < "$CONF" | pick_links)"
+  [ -n "$LINKS" ] || die "no vless:// link found in $CONF (put each link on its own line)"
+fi
 
 OUTBOUNDS=""
 SUMMARY=""
@@ -231,20 +300,41 @@ while IFS= read -r line; do
   COUNT=$((COUNT + 1))
   parse_link "$line" "$COUNT"
   OUTBOUNDS="$OUTBOUNDS$(outbound_json "proxy-$COUNT")$NL"
-  SUMMARY="${SUMMARY}  link $COUNT${L_NAME:+ ($L_NAME)}: server=${L_SERVER}:${L_PORT} type=${L_TYPE} sni=${L_SNI} fp=${L_FP} flow=${L_FLOW:-none}${NL}"
+  SUMMARY="${SUMMARY}  link $COUNT${L_NAME:+ ($L_NAME)}: server=${L_SERVER}:${L_PORT} type=${L_TYPE} security=${L_SECURITY} sni=${L_SNI} fp=${L_FP} flow=${L_FLOW:-none}${NL}"
 done <<EOF
 $LINKS
 EOF
 
-# ---- routing: one link goes straight out; several links go through a balancer ----
+# ---- routing: DIRECT rules first, then one link or, with several links, a balancer ----
 IN_TAGS='"http-in", "socks-in"'
+if [ "$COUNT" -eq 1 ]; then TARGET='"outboundTag": "proxy-1"'; else TARGET='"balancerTag": "links"'; fi
+DIRECT_RULES=""
+SOCKS_SNIFFING=""
+if [ "$DIRECT_COUNT" -gt 0 ]; then
+  probe="${PROBE_URL#*://}"; probe="${probe%%[/?#]*}"; probe="${probe##*@}"
+  case "$probe" in \[*) probe="${probe#\[}"; probe="${probe%%\]*}" ;; *) probe="${probe%%:*}" ;; esac
+  case "$probe" in
+    *:*) match="\"ip\": [ \"$(json_str "$probe")\" ]" ;;
+    *[!0-9.]*) match="\"domain\": [ \"full:$(json_str "$probe")\" ]" ;;
+    *) match="\"ip\": [ \"$(json_str "$probe")\" ]" ;;
+  esac
+  DIRECT_RULES="{ \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], $match, $TARGET },"
+  [ -z "$DIRECT_DOMAINS" ] ||
+    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"domain\": [ $DIRECT_DOMAINS ], \"outboundTag\": \"direct\" },"
+  [ -z "$DIRECT_IPS" ] ||
+    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"ip\": [ $DIRECT_IPS ], \"outboundTag\": \"direct\" },"
+  # SOCKS5 clients may send an IP they resolved themselves: read the name from the traffic, only for
+  # routing (the destination stays as the client asked).
+  SOCKS_SNIFFING=',
+      "sniffing": { "enabled": true, "destOverride": ["http","tls","quic"], "routeOnly": true }'
+fi
 if [ "$COUNT" -eq 1 ]; then
-  ROUTING="\"routing\": { \"rules\": [ { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"outboundTag\": \"proxy-1\" } ] },"
+  ROUTING="\"routing\": { \"rules\": [ $DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], $TARGET } ] },"
   OBSERVATORY=""
 else
   # fallbackTag is the first link, never "direct": with every link down, traffic fails instead of leaking.
   ROUTING="\"routing\": {
-    \"rules\": [ { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"balancerTag\": \"links\" } ],
+    \"rules\": [ $DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], $TARGET } ],
     \"balancers\": [ { \"tag\": \"links\", \"selector\": [ \"proxy-\" ], \"fallbackTag\": \"proxy-1\", \"strategy\": { \"type\": \"$FAILOVER_STRATEGY\" } } ]
   },"
   OBSERVATORY="\"observatory\": { \"subjectSelector\": [ \"proxy-\" ], \"probeUrl\": \"$(json_str "$PROBE_URL")\", \"probeInterval\": \"$PROBE_INTERVAL\", \"enableConcurrency\": true },"
@@ -268,7 +358,7 @@ cat > "$CFG" <<EOF
       "port": ${SOCKS_LISTEN_PORT},
       "protocol": "socks",
       "listen": "${LISTEN_ADDR}",
-      "settings": ${SOCKS_SETTINGS}
+      "settings": ${SOCKS_SETTINGS}${SOCKS_SNIFFING}
     }
   ],
   ${ROUTING}
@@ -286,6 +376,7 @@ else
   echo "VLESS-to-HTTP ${APP_VERSION:-dev}: ${COUNT} links, failover=${FAILOVER_STRATEGY} (probe ${PROBE_URL} every ${PROBE_INTERVAL}), auth=${AUTH}, loglevel=${LOG_LEVEL}"
 fi
 printf '%s' "$SUMMARY"
+[ "$DIRECT_COUNT" -eq 0 ] || echo "  direct (bypasses the tunnel, uses this host's own IP): $DIRECT_COUNT rule(s)"
 
 # ---- optional: print the generated config with secrets masked ----
 if [ "$PRINT_CONFIG" = 1 ]; then

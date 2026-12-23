@@ -8,18 +8,21 @@
 
 # VLESS-to-HTTP/SOCKS5 proxy
 
-A lightweight Dockerized **HTTP/HTTPS + SOCKS5 proxy** that forwards traffic through a **VLESS + Reality** server.
+A lightweight Dockerized **HTTP/HTTPS + SOCKS5 proxy** that forwards traffic through a **VLESS** server
+(**REALITY** or regular **TLS**).
 Designed for simplicity: paste your VLESS link into `vless.conf`, run Docker, and you're done.
 
 ---
 
 ## ✨ Features
-- VLESS + Reality client (Xray-core)
+- VLESS client (Xray-core) with REALITY or regular TLS
 - Supports `tcp` and `xhttp` transports
 - HTTP proxy inbound (works for HTTP and HTTPS via CONNECT)
 - SOCKS5 proxy inbound
 - Auto-generated `config.json`; secrets stay out of the logs (optional masked dump with `PRINT_CONFIG=1`)
 - Optional login/password for both proxies (`PROXY_USER`/`PROXY_PASS`)
+- Optional direct access to chosen sites, past the tunnel (`DIRECT`)
+- Link from `vless.conf` or from an environment variable (`VLESS_LINK`)
 - Several links in `vless.conf` = automatic failover (Xray observatory + balancer, no restarts)
 - Docker healthcheck that makes a real request through the tunnel
 - Runs as a non-root user
@@ -54,7 +57,7 @@ VLESS-to-HTTP/
 ├── .env.example           # optional settings: bind address, ports, login, log level, failover
 ├── tests/run.sh           # parser tests (synthetic links, Xray stubbed)
 ├── tests/e2e.sh           # end-to-end test against a throwaway local server (CI)
-└── vless.conf             # your VLESS Reality link(s), one per line
+└── vless.conf             # your VLESS link(s), one per line
 ```
 
 ---
@@ -81,9 +84,16 @@ XHTTP example:
 vless://UUID@HOST:PORT?security=reality&encryption=none&type=xhttp&path=%2Fmy-path&host=example.com&sni=example.com&pbk=PUBLIC_KEY&sid=SHORT_ID&fp=chrome&mode=auto
 ```
 
+TLS example (a server with a regular certificate):
+```bash
+vless://UUID@vpn.example.com:443?security=tls&encryption=none&sni=vpn.example.com&fp=chrome&flow=xtls-rprx-vision
+```
+
 Supported link parameters:
-- `security=reality` (the only supported security; may be omitted)
-- `pbk`, `sni` (required), `sid` (may be empty), `fp` (default `chrome`), `spx` (default `/`), `pqv`, `flow`
+- `security=reality` (default when omitted) or `security=tls`; `fp` (default `chrome`), `flow`
+- For `reality`: `pbk`, `sni` (required), `sid` (may be empty), `spx` (default `/`), `pqv`
+- For `tls`: `sni` (default: the server address), `alpn` (e.g. `h2%2Chttp%2F1.1`), `ech`, `pcs`, `vcn`,
+  see "TLS links" below
 - `encryption` (default `none`; a VLESS Encryption client string is passed to Xray as is)
 - `type=tcp`/`raw` or `type=xhttp` (`tcp` is the default if omitted)
 - For `xhttp`: `path` is required; `host`, `mode` and `extra` (URL-encoded JSON object) are optional
@@ -98,6 +108,25 @@ vless://49b4b82b-73f0-4772-86ca-ca5059375c63@45.127.127.127:443?security=reality
 > Tip: each link must be on one line. Every line that starts with `vless://` is used; other lines
 > (e.g. `# comments`) are ignored. A `#name` after a link is shown in the startup log.
 
+### TLS links
+The server certificate is checked as in a browser: it must be valid for `sni`. Xray-core has removed
+`allowInsecure`, so a link with `allowInsecure=1` is refused. For a self-signed certificate add its SHA-256
+to the link as `pcs` instead, which is also safer. On the server:
+```bash
+openssl x509 -in cert.pem -outform DER | sha256sum
+```
+and append `&pcs=THAT_HASH`. `vcn` checks the certificate against another name than `sni`. WebSocket, gRPC
+and HTTPUpgrade links are not supported (Xray-core marks these transports as deprecated); use `tcp` or `xhttp`.
+
+### Link in an environment variable
+Handy where mounting a file is inconvenient (Portainer, NAS): put the link into `VLESS_LINK`. When it is set,
+`vless.conf` is ignored. In `.env` keep the single quotes; several links are separated by spaces:
+```bash
+VLESS_LINK='vless://UUID@1.2.3.4:443?security=reality&pbk=...&sni=...&sid=...#main'
+```
+Unlike the file, the variable is visible in `docker inspect`. A changed `.env` needs `docker compose up -d`
+(`restart` keeps the old value).
+
 ### Several links: automatic failover
 Put several links into `vless.conf`, one per line (e.g. two servers, or TCP and XHTTP to the same server):
 ```
@@ -110,7 +139,8 @@ Xray then probes every link through its tunnel (`PROBE_URL`, every `PROBE_INTERV
 traffic over a working one; the container is not restarted. With `FAILOVER_STRATEGY=leastPing` (default) the
 fastest working link is used, so a dead link is skipped after its next failed probe and is used again
 once it answers. `random` and `roundRobin` spread connections over the working links.
-If every link is down, traffic fails (it never goes out directly) and the healthcheck turns `unhealthy`.
+If every link is down, traffic fails (it never goes out directly, except for sites you list in `DIRECT`) and
+the healthcheck turns `unhealthy`.
 
 > The probes are small regular requests to `PROBE_URL` through each link. A very short
 > `PROBE_INTERVAL` produces a noticeable periodic pattern; the default `1m` is a reasonable trade-off.
@@ -165,6 +195,8 @@ Optional settings go into `.env` next to `docker-compose.yml` (`cp .env.example 
 | `BIND_ADDR` | empty | Host address the ports are published on: empty = all interfaces (IPv4 and IPv6), a LAN address = that network only, `127.0.0.1` = this machine only |
 | `HTTP_PORT` / `SOCKS_PORT` | `9000` / `1080` | Host ports |
 | `PROXY_USER` / `PROXY_PASS` | empty | Login for both proxies (set both or neither) |
+| `VLESS_LINK` | empty | Link(s) to use instead of `vless.conf`, see "Link in an environment variable" |
+| `DIRECT` | empty | Sites and networks that bypass the tunnel, see "Direct access to chosen sites" |
 | `LOG_LEVEL` | `warning` | `debug`, `info`, `warning`, `error`, `none`. `debug`/`info` also log every visited destination |
 | `PRINT_CONFIG` | `0` | `1` prints the generated `config.json` at startup with UUID, keys and password masked |
 | `FAILOVER_STRATEGY` | `leastPing` | With several links: `leastPing` (fastest working), `random`, `roundRobin` |
@@ -182,6 +214,29 @@ PROXY_USER=me
 PROXY_PASS=a-long-random-password
 ```
 then `docker compose up -d`. Clients use `http://me:PASSWORD@HOST:9000` or `socks5://me:PASSWORD@HOST:1080`.
+
+## 🔀 Direct access to chosen sites
+By default everything goes through the tunnel. `DIRECT` in `.env` lists what should bypass it, for example
+sites that do not open from a foreign address:
+```bash
+DIRECT=geosite:category-ru,.ru,example.com,geoip:ru
+```
+Entries are separated by commas or spaces:
+
+| Entry | Matches |
+|---|---|
+| `example.com`, `.ru` | the domain and all its subdomains |
+| `full:www.example.com` | exactly this host |
+| `keyword:text` | hosts containing the text |
+| `geosite:category-ru` | a list from [domain-list-community](https://github.com/v2fly/domain-list-community/tree/master/data), shipped in the image |
+| `geoip:ru`, `192.0.2.0/24` | addresses of a country, an address or a network |
+
+- **These sites see the real IP address of your host**, not the server's. DNS for them is resolved locally too.
+- `geoip:` and networks apply only when the client asks for an IP address. A connection to a host name is matched
+  by name, because looking up every name locally would reveal the visited sites to your provider. If a site
+  is still tunnelled, add its domain.
+- Write non-Latin domains in punycode (`xn--p1ai` for `.рф`).
+- The `PROBE_URL` host always stays in the tunnel, so the healthcheck keeps testing the tunnel.
 
 ## 📞 UDP (Telegram calls, games, QUIC) — host network mode
 UDP works only through **SOCKS5** (HTTP proxies carry TCP only), and only in **host network mode**:
@@ -236,6 +291,7 @@ End-to-end test (needs Docker; starts a throwaway local server with generated ke
 ```bash
 docker compose restart
 ```
+With `VLESS_LINK` in `.env`: edit it there and run `docker compose up -d`.
 
 ## 🏷️ Versions and updates
 Releases are tagged `vX.Y.Z` ([Releases](https://github.com/thejohnd0e/VLESS-to-HTTP/releases), with the
@@ -244,10 +300,10 @@ list of changes). CI publishes `linux/amd64` and `linux/arm64` images to `ghcr.i
 | Tag | What it is |
 |---|---|
 | `latest` | Newest release with the current stable Xray-core (default) |
-| `1`, `1.0` | Newest release in that line |
-| `1.0.0` | That release, rebuilt with each new Xray-core and weekly (Alpine updates) |
-| `1.0.0-xray26.10.31` | That release with exactly that core; never changes, use it to pin or roll back |
-| `26.10.31` | Newest release with that core |
+| `1`, `1.1` | Newest release in that line |
+| `1.1.0` | That release; while it is the newest, rebuilt with each new Xray-core and weekly (Alpine updates) |
+| `1.1.0-xray26.12.22` | That release with that core; use it to pin or roll back |
+| `26.12.22` | Newest release with that core |
 | `edge` | Current `master`, not a release |
 
 The newest release is rebuilt daily when a new Xray-core is out and weekly anyway; an image is published
@@ -256,8 +312,8 @@ only after the tests pass. Update:
 docker compose pull
 docker compose up -d
 ```
-Pin a version (or roll back) with `IMAGE_TAG` in `.env`, e.g. `IMAGE_TAG=1.0.0-xray26.10.31`, then the same
-two commands. The version is shown in the first log line (`VLESS-to-HTTP 1.0.0: ...`).
+Pin a version (or roll back) with `IMAGE_TAG` in `.env`, e.g. `IMAGE_TAG=1.1.0-xray26.12.22`, then the same
+two commands. The version is shown in the first log line (`VLESS-to-HTTP 1.1.0: ...`).
 
 `docker-compose.yml` still has `build: .`, so it builds locally when the image cannot be pulled.
 
@@ -269,7 +325,8 @@ the cache:
 docker compose build --pull --no-cache
 docker compose up -d
 ```
-To pin a specific core: `docker compose build --build-arg XRAY_VERSION=v26.10.21`.
+To pin a specific core: `docker compose build --build-arg XRAY_VERSION=v26.12.22`.
+Xray-core 26.12.22 and newer need VLESS-to-HTTP 1.0.1 or newer.
 
 Do this when your server's Xray-core is updated: newer servers can refuse clients from older cores
 (see Troubleshooting).
@@ -291,6 +348,10 @@ Do this when your server's Xray-core is updated: newer servers can refuse client
   - `PROXY_USER`/`PROXY_PASS` are set; pass them in the client.
 - **HTTP returns 503**
   - Usually your VLESS parameters are incorrect (pbk/sid/sni/flow).
+- **`ERR: ... allowInsecure is not supported` or `x509: certificate signed by unknown authority` in the log**
+  - The TLS server has a self-signed certificate: add its SHA-256 as `pcs`, see "TLS links".
+- **A site from `DIRECT` still goes through the tunnel**
+  - Add its domain itself: `geoip:` does not apply to connections made by host name.
 - **Container exits with `ERR: empty PATH for xhttp transport`**
   - Add `path=...` to the VLESS URL when `type=xhttp`.
 - **TLS errors during CONNECT**
