@@ -29,7 +29,9 @@ jobs:
         run: shellcheck -s sh entrypoint.sh healthcheck.sh tests/run.sh && shellcheck tests/e2e.sh
 
       - name: Parser tests in Alpine (busybox sh/sed, as in the image)
-        run: docker run --rm -v "$PWD:/w:ro" -w /w alpine:3.23 sh -c 'apk add -q --no-cache jq && sh tests/run.sh'
+        run: |
+          base=$(sed -n 's/^FROM \(alpine:[0-9.]*\)$/\1/p' Dockerfile)
+          docker run --rm -v "$PWD:/w:ro" -w /w "$base" sh -c 'apk add -q --no-cache jq && sh tests/run.sh'
 
       - name: Compose port bindings (default = all interfaces, BIND_ADDR restricts)
         run: |
@@ -45,6 +47,11 @@ jobs:
             jq -c '.services."vless-proxy" | [.network_mode, (.ports // []), .environment.LISTEN_ADDR, .environment.HTTP_LISTEN_PORT, .environment.SOCKS_LISTEN_PORT]')
           echo "host mode: $host"
           [ "$host" = '["host",[],"0.0.0.0","3128","1080"]' ]
+          # .env as documented: quoted link(s) with "&" and "#name", and a DIRECT list
+          printf '%s\n' "VLESS_LINK='vless://u@h:443?a=1&b=2#one vless://u@h2:443?a=1#two'" "DIRECT=geosite:category-ru,.ru" > ci.env
+          got=$(docker compose --env-file ci.env config --format json | jq -c '.services."vless-proxy".environment | [.VLESS_LINK, .DIRECT]')
+          echo "env: $got"
+          [ "$got" = '["vless://u@h:443?a=1&b=2#one vless://u@h2:443?a=1#two","geosite:category-ru,.ru"]' ]
 
       - name: Build the image
         run: docker build -t vless-to-http:test .
@@ -58,9 +65,14 @@ jobs:
             printf '%s\n' "$1" > vless.conf
             shift
             # XRAY_BIN=/bin/true: the entrypoint only renders config.json; then Xray validates it.
+            rc=0
             docker run --rm -v "$PWD/vless.conf:/app/vless.conf:ro" -e XRAY_BIN=/bin/true "$@" \
-              vless-to-http:test sh -c '/app/entrypoint.sh && Xray run -test -config /tmp/config.json'
+              vless-to-http:test sh -c '/app/entrypoint.sh && Xray run -test -config /tmp/config.json' > out.txt 2>&1 || rc=$?
+            cat out.txt
+            grep -i 'deprecated' out.txt >> deprecated.txt || true
+            return $rc
           }
+          : > deprecated.txt
           check "vless://$uuid@203.0.113.10:443?security=reality&pbk=$pbk&sni=example.com&sid=abcd&flow=xtls-rprx-vision"
           check "vless://$uuid@203.0.113.10:443?security=reality&pbk=$pbk&sni=example.com&sid=" -e PROXY_USER=alice -e 'PROXY_PASS=p"w\d'
           check "vless://$uuid@203.0.113.10:443?security=reality&type=xhttp&path=%2Fx&mode=auto&pbk=$pbk&sni=example.com&sid=ab" -e LOG_LEVEL=debug
@@ -71,6 +83,18 @@ jobs:
           '
           check "$a$nl$b" -e FAILOVER_STRATEGY=leastPing
           check "$a$nl$b" -e FAILOVER_STRATEGY=roundRobin
+          t="vless://$uuid@203.0.113.10:443?security=tls&sni=example.com"
+          check "$t&flow=xtls-rprx-vision"
+          check "$t&type=xhttp&path=/x&alpn=h2&fp=firefox&vcn=example.com&pcs=$(printf 'ab%.0s' $(seq 32))"
+          check "# only VLESS_LINK" -e "VLESS_LINK=$a $b" -e DIRECT=geosite:category-ru,.ru,geoip:ru,geoip:private,192.0.2.0/24
+          check "$a" -e DIRECT=.ru -e DIRECT_PROXY=socks5://192.0.2.5:1080
+          check "$a" -e DIRECT=.ru -e DIRECT_PROXY=http://u:p@192.0.2.5:3128
+          # Settings that Xray is going to remove: a warning on the run, not a failure (the image still works).
+          if [ -s deprecated.txt ]; then
+            sed 's/^.*\[Warning\] //' deprecated.txt | sort -u | while IFS= read -r l; do
+              echo "::warning title=Xray deprecation::$l"; echo "- Xray deprecation: $l" >> "$GITHUB_STEP_SUMMARY"
+            done
+          fi
 
       - name: Image runs as non-root and ships the healthcheck
         run: |

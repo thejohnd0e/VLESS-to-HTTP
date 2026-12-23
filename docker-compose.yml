@@ -1,7 +1,7 @@
 services:
   vless-proxy:
     container_name: vless-to-http
-    # IMAGE_TAG in .env pins a release, e.g. 1.0.0 or 1.0.0-xray26.10.31 (default: latest release)
+    # IMAGE_TAG in .env pins a release, e.g. 1.1.0 or 1.1.0-xray26.12.22 (default: latest release)
     image: ghcr.io/thejohnd0e/vless-to-http:${IMAGE_TAG:-latest}
     build: .
     ports:
@@ -10,6 +10,9 @@ services:
       - "${BIND_ADDR:+${BIND_ADDR}:}${HTTP_PORT:-9000}:8080"    # HTTP proxy
       - "${BIND_ADDR:+${BIND_ADDR}:}${SOCKS_PORT:-1080}:1080"   # SOCKS5 proxy
     environment:
+      VLESS_LINK: ${VLESS_LINK:-}
+      DIRECT: ${DIRECT:-}
+      DIRECT_PROXY: ${DIRECT_PROXY:-}
       LOG_LEVEL: ${LOG_LEVEL:-warning}
       PROXY_USER: ${PROXY_USER:-}
       PROXY_PASS: ${PROXY_PASS:-}

@@ -1,7 +1,7 @@
 # ---- stage 1: download and verify Xray-core ----
-FROM alpine:3.23 AS xray
+FROM alpine:3.25 AS xray
 
-# TARGETARCH is set by buildx (amd64, arm64, arm); XRAY_VERSION is "latest" or a tag such as v26.10.21.
+# TARGETARCH is set by buildx (amd64, arm64, arm); XRAY_VERSION is "latest" or a tag such as v26.12.22.
 ARG TARGETARCH
 ARG XRAY_VERSION=latest
 
@@ -28,7 +28,7 @@ RUN set -eux; \
     chmod 755 /out/xray; chmod 644 /out/geoip.dat /out/geosite.dat
 
 # ---- stage 2: runtime ----
-FROM alpine:3.23
+FROM alpine:3.25
 
 # Project version and source revision, set by CI (e.g. 1.0.0, or "edge"); shown in the startup log
 # and in the image labels.

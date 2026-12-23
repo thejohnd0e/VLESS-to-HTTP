@@ -145,8 +145,8 @@ expect_ok "VLESS Encryption and pqv" && check "VLESS Encryption and pqv" "$(jq -
 run_entry "${L}203.0.113.10:443?$Q&type=xhttp&path=/x&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A%2216-32%22%7D%7D"
 expect_ok "xhttp extra" && check "xhttp extra" "$(jq -c "$ob.streamSettings.xhttpSettings.extra" "$CFG")" '{"xmux":{"maxConcurrency":"16-32"}}'
 
-run_entry "${L}203.0.113.10:443?$Q&security=tls"
-expect_fail "security=tls rejected" "only reality"
+run_entry "${L}203.0.113.10:443?$Q&security=none"
+expect_fail "security=none rejected" "only reality and tls"
 run_entry "${L}203.0.113.10:443?$Q&headerType=http"
 expect_fail "headerType=http rejected" "headerType"
 run_entry "${L}203.0.113.10:99999?$Q"
@@ -197,8 +197,6 @@ expect_fail "bad third link names its number" "link 3: security=none"
 run_entry "$TWO"
 if printf '%s' "$OUT" | grep -q -e "$UUID" -e "$PBK"; then bad "two links: no secrets in output" "$OUT"; else ok "two links: no secrets in output"; fi
 
-run_entry "$BASE"
-
 # ---- 7. listen address and ports (host network mode) ----
 run_entry "$BASE"
 check "default listen" "$(jq -c '[.inbounds[] | [.tag, .listen, .port]]' "$CFG")" '[["http-in","0.0.0.0",8080],["socks-in","0.0.0.0",1080]]'
@@ -230,6 +228,85 @@ expect_fail "xhttp without path" "empty PATH"
 
 run_entry "vless://$UUID@203.0.113.10:443?security=reality&type=ws&pbk=$PBK&sni=example.com&sid=ab"
 expect_fail "unsupported type" "unsupported transport"
+
+# ---- 9. security=tls ----
+T="${L}203.0.113.10:443?security=tls"
+run_entry "${L}vpn.example.com:443?security=tls&flow=xtls-rprx-vision"
+expect_ok "tls: defaults" && check "tls: sni defaults to the server, fp to chrome" "$(jq -c "$ob.streamSettings | [.security, .tlsSettings, .realitySettings]" "$CFG")" '["tls",{"serverName":"vpn.example.com","fingerprint":"chrome"},null]'
+check "tls: shown in the summary" "$(printf '%s' "$OUT" | grep -c 'security=tls sni=vpn.example.com')" 1
+
+run_entry "$T&sni=example.com&fp=firefox&alpn=h2%2Chttp%2F1.1&pcs=AB:cd&vcn=a.example.com&ech=x%2By&type=xhttp&path=/x"
+expect_ok "tls: all parameters" && check "tls: all parameters" "$(jq -c "$ob.streamSettings | [.network, .tlsSettings]" "$CFG")" '["xhttp",{"serverName":"example.com","fingerprint":"firefox","alpn":["h2","http/1.1"],"echConfigList":"x+y","pinnedPeerCertSha256":"AB:cd","verifyPeerCertByName":"a.example.com"}]'
+
+run_entry "$T&sni=example.com&allowInsecure=1"
+expect_fail "tls: allowInsecure explains pcs" "pcs=SHA256"
+run_entry "$T&sni=example.com&allowInsecure=1&vcn=a.example.com"
+expect_fail "tls: allowInsecure with vcn only (does not trust a self-signed certificate)" "pcs=SHA256"
+run_entry "$T&sni=example.com&allowInsecure=0"
+expect_ok "tls: allowInsecure=0" && ok "tls: allowInsecure=0 is fine"
+run_entry "$T&sni=example.com&allowInsecure=1&pcs=abcd"
+expect_ok "tls: allowInsecure with pcs" && ok "tls: allowInsecure with pcs is fine"
+run_entry "$T&sni=example.com&alpn=h2%22"
+expect_fail "tls: bad alpn" "bad alpn"
+run_entry "$T&sni=example.com&pcs=xyz"
+expect_fail "tls: bad pcs" "pcs must be"
+
+# ---- 10. VLESS_LINK instead of vless.conf ----
+run_entry "# empty" "VLESS_LINK=$BASE#env"
+expect_ok "VLESS_LINK" && check "VLESS_LINK" "$(jqv '.outbounds[0].settings.address')" 203.0.113.10
+if printf '%s' "$OUT" | grep -q -e "$UUID" -e "$PBK"; then bad "VLESS_LINK: no secrets in output" "$OUT"; else ok "VLESS_LINK: no secrets in output"; fi
+
+run_entry "${L}192.0.2.1:443?$Q" "VLESS_LINK=$BASE ${L}198.51.100.20:443?$Q
+${L}198.51.100.21:443?$Q"
+expect_ok "VLESS_LINK: several links win over the file" && check "VLESS_LINK: several links win over the file" "$(jq -c '[.outbounds[].settings.address // empty]' "$CFG")" '["203.0.113.10","198.51.100.20","198.51.100.21"]'
+
+run_entry "$BASE" VLESS_LINK=https://example.com
+expect_fail "VLESS_LINK without a link" "VLESS_LINK is set but"
+
+OUT="$(env -i PATH="$PATH" VLESS_LINK="$BASE" VLESS_CONF="$WORK/missing.conf" XRAY_CONFIG="$CFG" XRAY_BIN="$STUB" sh "$ENTRY" 2>&1)"; RC=$?
+expect_ok "VLESS_LINK needs no file" && ok "VLESS_LINK needs no file"
+
+# ---- 11. DIRECT ----
+run_entry "$BASE"
+check "no DIRECT: one rule, no SOCKS sniffing" "$(jq -c '[(.routing.rules | length), .inbounds[1].sniffing]' "$CFG")" '[1,null]'
+
+run_entry "$BASE" "DIRECT=geosite:category-ru, .ru example.com,full:a.example.org geoip:ru 192.0.2.0/24,2001:db8::/32"
+if expect_ok "DIRECT"; then
+  check "DIRECT: rules in order" "$(jq -c '[.routing.rules[] | [.domain // .ip, .outboundTag]]' "$CFG")" '[[["full:www.gstatic.com"],"proxy-1"],[["geosite:category-ru","domain:ru","domain:example.com","full:a.example.org"],"direct"],[["geoip:ru","192.0.2.0/24","2001:db8::/32"],"direct"],[null,"proxy-1"]]'
+  check "DIRECT: SOCKS sniffing is for routing only" "$(jq -c '.inbounds[1].sniffing | [.enabled, .routeOnly]' "$CFG")" '[true,true]'
+  check "DIRECT: shown in the summary" "$(printf '%s' "$OUT" | grep -c 'direct (bypasses the tunnel.*: 7 rule')" 1
+fi
+
+run_entry "$TWO" DIRECT=example.com PROBE_URL=http://192.0.2.7:8080/x
+expect_ok "DIRECT with failover" && check "DIRECT with failover" "$(jq -c '[.routing.rules[] | [.domain // .ip, .balancerTag // .outboundTag]]' "$CFG")" '[[["192.0.2.7"],"links"],[["domain:example.com"],"direct"],[null,"links"]]'
+
+for v in https://example.com 'a"b' geosite: 123 'пример.рф' '*'; do
+  run_entry "$BASE" "DIRECT=$v"
+  expect_fail "DIRECT rejects $v" "DIRECT: bad entry"
+done
+
+# ---- 12. DIRECT_PROXY ----
+run_entry "$BASE" DIRECT=.ru,geoip:ru DIRECT_PROXY=socks5://192.168.0.12:8236 PRINT_CONFIG=1
+if expect_ok "DIRECT_PROXY"; then
+  check "DIRECT_PROXY: socks outbound" "$(jq -c '[.outbounds[] | [.tag, .protocol]], .outbounds[1].settings' "$CFG" | tr '\n' ' ')" '[["proxy-1","vless"],["direct-proxy","socks"],["direct","freedom"]] {"address":"192.168.0.12","port":8236} '
+  check "DIRECT_PROXY: nothing is routed straight out" "$(jq -c '[.routing.rules[].outboundTag]' "$CFG")" '["proxy-1","direct-proxy","direct-proxy","proxy-1"]'
+  check "DIRECT_PROXY: shown in the summary" "$(printf '%s' "$OUT" | grep -c 'through socks proxy 192.168.0.12:8236): 2 rule')" 1
+fi
+
+run_entry "$TWO" DIRECT=.ru 'DIRECT_PROXY=http://bob:p%40ss"w@[2001:db8::5]:3128/' PRINT_CONFIG=1
+if expect_ok "DIRECT_PROXY with login"; then
+  check "DIRECT_PROXY with login" "$(jq -c '.outbounds[2] | [.protocol, .settings]' "$CFG")" '["http",{"address":"2001:db8::5","port":3128,"user":"bob","pass":"p@ss\"w"}]'
+  if printf '%s' "$OUT" | grep -q -e 'p@ss' -e 'p%40ss'; then bad "DIRECT_PROXY: password is not printed" "$OUT"; else ok "DIRECT_PROXY: password is not printed"; fi
+fi
+
+run_entry "$BASE" DIRECT_PROXY=socks5://192.0.2.1:1080
+expect_fail "DIRECT_PROXY without DIRECT" "DIRECT is empty"
+for v in 192.0.2.1:1080 https://192.0.2.1:1 socks5://192.0.2.1 socks5://192.0.2.1:0 socks5://192.0.2.1:70000 socks5://secret@192.0.2.1:1 socks5://2001:db8::1:1 'socks5://a"b:1'; do
+  run_entry "$BASE" DIRECT=.ru "DIRECT_PROXY=$v"
+  expect_fail "DIRECT_PROXY rejects $v" "DIRECT_PROXY"
+done
+run_entry "$BASE" DIRECT=.ru DIRECT_PROXY=socks5://secret@192.0.2.1:1
+if printf '%s' "$OUT" | grep -q secret; then bad "DIRECT_PROXY: errors do not repeat the login" "$OUT"; else ok "DIRECT_PROXY: errors do not repeat the login"; fi
 
 echo
 echo "passed: $PASS, failed: $FAIL"
