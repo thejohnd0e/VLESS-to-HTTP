@@ -203,7 +203,7 @@ outbound_json() {
       "tag": "$tag",
       "protocol": "vless",
       "settings": {
-        "vnext": [ { "address": "$(json_str "$L_SERVER")", "port": $L_PORT, "users": [ { $user } ] } ]
+        "address": "$(json_str "$L_SERVER")", "port": $L_PORT, $user
       },
       "streamSettings": {
         "network": "$L_TYPE",

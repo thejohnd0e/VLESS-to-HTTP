@@ -47,12 +47,12 @@ expect_fail() {  # name pattern
 
 # ---- 1. reading vless.conf ----
 run_entry "$BASE"
-expect_ok "plain link" && check "plain link" "$(jqv '.outbounds[0].settings.vnext[0].users[0].id')" "$UUID"
+expect_ok "plain link" && check "plain link" "$(jqv '.outbounds[0].settings.id')" "$UUID"
 
 run_entry "# Put your key here
 $BASE
 "
-expect_ok "comment line above the link" && check "comment line above the link" "$(jqv '.outbounds[0].settings.vnext[0].address')" 203.0.113.10
+expect_ok "comment line above the link" && check "comment line above the link" "$(jqv '.outbounds[0].settings.address')" 203.0.113.10
 
 run_entry "$(printf '%s#my-server\r\n# trailing comment\r\n' "$BASE")"
 expect_ok "CRLF, fragment and trailing comment" && check "CRLF, fragment and trailing comment" "$(jqv '.outbounds[0].streamSettings.realitySettings.shortId')" abcd1234
@@ -122,13 +122,13 @@ Q="pbk=$PBK&sni=example.com&sid=ab"
 ob='.outbounds[0]'
 
 run_entry "${L}[2001:db8::1]:8443?$Q"
-expect_ok "IPv6 server" && check "IPv6 server" "$(jq -c "$ob.settings.vnext[0] | [.address, .port]" "$CFG")" '["2001:db8::1",8443]'
+expect_ok "IPv6 server" && check "IPv6 server" "$(jq -c "$ob.settings | [.address, .port]" "$CFG")" '["2001:db8::1",8443]'
 
 run_entry "${L}203.0.113.10:443?type=xhttp&path=%2Fx&host=cdn.example.com:8443&$Q"
-expect_ok "colon in host= does not change the port" && check "colon in host= does not change the port" "$(jqv "$ob.settings.vnext[0].port")" 443
+expect_ok "colon in host= does not change the port" && check "colon in host= does not change the port" "$(jqv "$ob.settings.port")" 443
 
 run_entry "${L}203.0.113.10:0443/?$Q"
-expect_ok "leading zero port and trailing slash" && check "leading zero port and trailing slash" "$(jqv "$ob.settings.vnext[0].port")" 443
+expect_ok "leading zero port and trailing slash" && check "leading zero port and trailing slash" "$(jqv "$ob.settings.port")" 443
 
 run_entry "${L}203.0.113.10:443?$Q&spx=%2fabc%3Fq%3D1&type=xhttp&path=%2Fp%20x"
 expect_ok "percent decoding" && check "percent decoding" "$(jq -c "$ob.streamSettings | [.realitySettings.spiderX, .xhttpSettings.path]" "$CFG")" '["/abc?q=1","/p x"]'
@@ -140,7 +140,7 @@ run_entry "${L}203.0.113.10:443?$Q&type=raw"
 expect_ok "type=raw is tcp" && check "type=raw is tcp" "$(jqv "$ob.streamSettings.network")" tcp
 
 run_entry "${L}203.0.113.10:443?$Q&encryption=mlkem768x25519plus.native.0rtt.SYNTH&pqv=SYNTHPQV"
-expect_ok "VLESS Encryption and pqv" && check "VLESS Encryption and pqv" "$(jq -c "$ob | [.settings.vnext[0].users[0].encryption, .streamSettings.realitySettings.mldsa65Verify]" "$CFG")" '["mlkem768x25519plus.native.0rtt.SYNTH","SYNTHPQV"]'
+expect_ok "VLESS Encryption and pqv" && check "VLESS Encryption and pqv" "$(jq -c "$ob | [.settings.encryption, .streamSettings.realitySettings.mldsa65Verify]" "$CFG")" '["mlkem768x25519plus.native.0rtt.SYNTH","SYNTHPQV"]'
 
 run_entry "${L}203.0.113.10:443?$Q&type=xhttp&path=/x&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A%2216-32%22%7D%7D"
 expect_ok "xhttp extra" && check "xhttp extra" "$(jq -c "$ob.streamSettings.xhttpSettings.extra" "$CFG")" '{"xmux":{"maxConcurrency":"16-32"}}'
@@ -173,7 +173,7 @@ fi
 
 run_entry "$TWO"
 if expect_ok "two links"; then
-  check "two links: outbounds" "$(jq -c '[.outbounds[] | [.tag, .settings.vnext[0].address // null]]' "$CFG")" '[["proxy-1","203.0.113.10"],["proxy-2","198.51.100.20"],["direct",null]]'
+  check "two links: outbounds" "$(jq -c '[.outbounds[] | [.tag, .settings.address // null]]' "$CFG")" '[["proxy-1","203.0.113.10"],["proxy-2","198.51.100.20"],["direct",null]]'
   check "two links: balancer" "$(jq -c '.routing | [.rules[0].inboundTag, .rules[0].balancerTag, .balancers[0].selector, .balancers[0].fallbackTag, .balancers[0].strategy.type]' "$CFG")" '[["http-in","socks-in"],"links",["proxy-"],"proxy-1","leastPing"]'
   check "two links: observatory" "$(jq -c '.observatory | [.subjectSelector, .probeUrl, .probeInterval, .enableConcurrency]' "$CFG")" '[["proxy-"],"https://www.gstatic.com/generate_204","1m",true]'
   check "two links: names in summary" "$(printf '%s' "$OUT" | grep -c -e 'link 1 (Primary NL)' -e 'link 2 (backup)' -e '2 links, failover=leastPing')" 3
