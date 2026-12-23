@@ -283,6 +283,29 @@ for v in https://example.com 'a"b' geosite: 123 'пример.рф' '*'; do
   expect_fail "DIRECT rejects $v" "DIRECT: bad entry"
 done
 
+# ---- 12. DIRECT_PROXY ----
+run_entry "$BASE" DIRECT=.ru,geoip:ru DIRECT_PROXY=socks5://192.168.0.12:8236 PRINT_CONFIG=1
+if expect_ok "DIRECT_PROXY"; then
+  check "DIRECT_PROXY: socks outbound" "$(jq -c '[.outbounds[] | [.tag, .protocol]], .outbounds[1].settings' "$CFG" | tr '\n' ' ')" '[["proxy-1","vless"],["direct-proxy","socks"],["direct","freedom"]] {"address":"192.168.0.12","port":8236} '
+  check "DIRECT_PROXY: nothing is routed straight out" "$(jq -c '[.routing.rules[].outboundTag]' "$CFG")" '["proxy-1","direct-proxy","direct-proxy","proxy-1"]'
+  check "DIRECT_PROXY: shown in the summary" "$(printf '%s' "$OUT" | grep -c 'through socks proxy 192.168.0.12:8236): 2 rule')" 1
+fi
+
+run_entry "$TWO" DIRECT=.ru 'DIRECT_PROXY=http://bob:p%40ss"w@[2001:db8::5]:3128/' PRINT_CONFIG=1
+if expect_ok "DIRECT_PROXY with login"; then
+  check "DIRECT_PROXY with login" "$(jq -c '.outbounds[2] | [.protocol, .settings]' "$CFG")" '["http",{"address":"2001:db8::5","port":3128,"user":"bob","pass":"p@ss\"w"}]'
+  if printf '%s' "$OUT" | grep -q -e 'p@ss' -e 'p%40ss'; then bad "DIRECT_PROXY: password is not printed" "$OUT"; else ok "DIRECT_PROXY: password is not printed"; fi
+fi
+
+run_entry "$BASE" DIRECT_PROXY=socks5://192.0.2.1:1080
+expect_fail "DIRECT_PROXY without DIRECT" "DIRECT is empty"
+for v in 192.0.2.1:1080 https://192.0.2.1:1 socks5://192.0.2.1 socks5://192.0.2.1:0 socks5://192.0.2.1:70000 socks5://secret@192.0.2.1:1 socks5://2001:db8::1:1 'socks5://a"b:1'; do
+  run_entry "$BASE" DIRECT=.ru "DIRECT_PROXY=$v"
+  expect_fail "DIRECT_PROXY rejects $v" "DIRECT_PROXY"
+done
+run_entry "$BASE" DIRECT=.ru DIRECT_PROXY=socks5://secret@192.0.2.1:1
+if printf '%s' "$OUT" | grep -q secret; then bad "DIRECT_PROXY: errors do not repeat the login" "$OUT"; else ok "DIRECT_PROXY: errors do not repeat the login"; fi
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

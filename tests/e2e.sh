@@ -13,7 +13,7 @@ URL=https://www.gstatic.com/generate_204
 DEAD="203.0.113.1"   # TEST-NET-3, never answers
 
 cleanup() {
-  docker rm -f v2h-srv v2h-cli >/dev/null 2>&1 || true
+  docker rm -f v2h-srv v2h-cli v2h-up >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -60,7 +60,7 @@ EOF
 chmod 644 "$WORK/server.json"
 
 docker network create "$NET" >/dev/null
-# Also published on the runner's loopback for the host-network-mode client (step 7).
+# Also published on the runner's loopback for the host-network-mode client (step 8).
 docker run -d --name v2h-srv --network "$NET" -p 127.0.0.1:4443:4443 -v "$WORK/server.json:/srv.json:ro" \
   -v "$WORK/tls.crt:/tls.crt:ro" -v "$WORK/tls.key:/tls.key:ro" \
   --entrypoint Xray "$IMAGE" run -config /srv.json >/dev/null
@@ -173,7 +173,24 @@ code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --proxy http://127.0
 echo "ok   - a site that is not listed does not go direct"
 health 1   # www.gstatic.com is in geosite:google, but the probe stays in the tunnel
 
-echo "# 7. host network mode: UDP through SOCKS5 (what e.g. Telegram calls need)"
+echo "# 7. DIRECT_PROXY: listed sites go through another proxy (here: a second container with a login)"
+printf '%s\n' "$VISION" > "$WORK/up.conf"; chmod 644 "$WORK/up.conf"
+docker run -d --name v2h-up --network "$NET" -v "$WORK/up.conf:/app/vless.conf:ro" \
+  -e LOG_LEVEL=info -e PROXY_USER=up -e PROXY_PASS='p@ss' "$IMAGE" >/dev/null
+for up in "socks5://up:p%40ss@v2h-up:1080" "http://up:p%40ss@v2h-up:8080"; do
+  start_client "$DEADLINK" -e DIRECT=github.com -e "DIRECT_PROXY=$up"
+  sleep 3
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --proxy http://127.0.0.1:19000 https://github.com || true)"
+  [ "$code" = 200 ] || fail "DIRECT_PROXY ${up%%:*}: got $code"
+  echo "ok   - github.com goes through the ${up%%:*} proxy"
+done
+[ "$(docker logs v2h-up 2>&1 | grep -c 'accepted .*github.com:443')" -ge 2 ] || fail "the second proxy did not see github.com twice"
+docker stop v2h-up >/dev/null
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --proxy http://127.0.0.1:19000 https://github.com || true)"
+[ "$code" != 200 ] || fail "with DIRECT_PROXY down the site went straight out"
+echo "ok   - with that proxy down the site fails instead of using the host's own IP"
+
+echo "# 8. host network mode: UDP through SOCKS5 (what e.g. Telegram calls need)"
 docker rm -f v2h-cli >/dev/null 2>&1 || true
 printf '%s\n' "${VISION/@v2h-srv:4443/@127.0.0.1:4443}" > "$WORK/vless.conf"
 host_client() {

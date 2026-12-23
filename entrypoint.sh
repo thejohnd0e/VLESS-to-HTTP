@@ -11,6 +11,8 @@ XRAY_BIN="${XRAY_BIN:-/usr/local/bin/Xray}"
 #   VLESS_LINK         vless:// link(s), separated by spaces or newlines; used instead of vless.conf.
 #   DIRECT             destinations that bypass the tunnel (comma/space separated): example.com,
 #                      geosite:NAME, geoip:NAME, an IP or CIDR, full:HOST, keyword:TEXT. Default: none.
+#   DIRECT_PROXY       socks5:// or http://[USER:PASS@]HOST:PORT; DIRECT destinations go through this
+#                      proxy instead of straight out from the host.
 #   LOG_LEVEL          Xray error-log level: debug|info|warning|error|none (default warning).
 #                      The access log (every visited destination) is written only for debug/info.
 #   PROXY_USER         \ when both are set, the HTTP and SOCKS5 inbounds require this login.
@@ -25,6 +27,7 @@ XRAY_BIN="${XRAY_BIN:-/usr/local/bin/Xray}"
 #   SOCKS_LISTEN_PORT  SOCKS5 proxy port (default 1080)
 VLESS_LINK="${VLESS_LINK:-}"
 DIRECT="${DIRECT:-}"
+DIRECT_PROXY="${DIRECT_PROXY:-}"
 LOG_LEVEL="${LOG_LEVEL:-warning}"
 PROXY_USER="${PROXY_USER:-}"
 PROXY_PASS="${PROXY_PASS:-}"
@@ -133,6 +136,44 @@ for d in "$@"; do
   else DIRECT_IPS="${DIRECT_IPS:+$DIRECT_IPS, }\"$d\""; fi
   DIRECT_COUNT=$((DIRECT_COUNT + 1))
 done
+
+# ---- DIRECT_PROXY: another proxy for the DIRECT destinations ----
+# The value may hold a password, so the errors do not repeat it.
+DIRECT_TAG=direct
+DIRECT_OUTBOUND=""
+DIRECT_VIA="uses this host's own IP"
+if [ -n "$DIRECT_PROXY" ]; then
+  [ "$DIRECT_COUNT" -gt 0 ] || die "DIRECT_PROXY is set but DIRECT is empty"
+  has_cntrl "$DIRECT_PROXY" && die "DIRECT_PROXY contains control characters"
+  case "$DIRECT_PROXY" in
+    socks5://*|socks5h://*|socks://*) dp_proto=socks ;;
+    http://*) dp_proto=http ;;
+    *) die "DIRECT_PROXY must be socks5://[USER:PASS@]HOST:PORT or http://[USER:PASS@]HOST:PORT" ;;
+  esac
+  dp="${DIRECT_PROXY#*://}"; dp="${dp%/}"
+  dp_auth=""
+  case "$dp" in
+    *@*)
+      dp_login="${dp%@*}"; dp="${dp##*@}"
+      case "$dp_login" in ?*:?*) ;; *) die "DIRECT_PROXY: the login must be USER:PASS" ;; esac
+      dp_user="$(pct_decode "${dp_login%%:*}")"; dp_pass="$(pct_decode "${dp_login#*:}")"
+      has_cntrl "$dp_user$dp_pass" && die "DIRECT_PROXY: control characters in the login"
+      dp_auth=", \"user\": \"$(json_str "$dp_user")\", \"pass\": \"$(json_str "$dp_pass")\"" ;;
+  esac
+  case "$dp" in
+    \[*\]:*) dp_host="${dp#\[}"; dp_host="${dp_host%%\]*}"; dp_port="${dp##*\]:}" ;;
+    *:*:*) die "DIRECT_PROXY: write an IPv6 address as [addr]:port" ;;
+    *:*) dp_host="${dp%:*}"; dp_port="${dp##*:}" ;;
+    *) die "DIRECT_PROXY: no port after the address" ;;
+  esac
+  case "$dp_host" in ''|*[!A-Za-z0-9.:_-]*) die "DIRECT_PROXY: bad address" ;; esac
+  case "$dp_port" in ''|0*|*[!0-9]*) die "DIRECT_PROXY: bad port" ;; esac
+  [ "${#dp_port}" -le 5 ] && [ "$dp_port" -le 65535 ] || die "DIRECT_PROXY: port out of range"
+  DIRECT_TAG=direct-proxy
+  DIRECT_VIA="through $dp_proto proxy $dp"
+  DIRECT_OUTBOUND="    { \"tag\": \"$DIRECT_TAG\", \"protocol\": \"$dp_proto\", \"settings\": { \"address\": \"$dp_host\", \"port\": $dp_port$dp_auth } },
+"
+fi
 
 # ---- parse one vless:// link into the L_* variables ----
 # vless://UUID@HOST:PORT[/]?key=value&...#name ; HOST may be an IPv6 literal in [brackets].
@@ -320,9 +361,9 @@ if [ "$DIRECT_COUNT" -gt 0 ]; then
   esac
   DIRECT_RULES="{ \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], $match, $TARGET },"
   [ -z "$DIRECT_DOMAINS" ] ||
-    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"domain\": [ $DIRECT_DOMAINS ], \"outboundTag\": \"direct\" },"
+    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"domain\": [ $DIRECT_DOMAINS ], \"outboundTag\": \"$DIRECT_TAG\" },"
   [ -z "$DIRECT_IPS" ] ||
-    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"ip\": [ $DIRECT_IPS ], \"outboundTag\": \"direct\" },"
+    DIRECT_RULES="$DIRECT_RULES { \"type\": \"field\", \"inboundTag\": [ $IN_TAGS ], \"ip\": [ $DIRECT_IPS ], \"outboundTag\": \"$DIRECT_TAG\" },"
   # SOCKS5 clients may send an IP they resolved themselves: read the name from the traffic, only for
   # routing (the destination stays as the client asked).
   SOCKS_SNIFFING=',
@@ -364,7 +405,7 @@ cat > "$CFG" <<EOF
   ${ROUTING}
   ${OBSERVATORY}
   "outbounds": [
-${OUTBOUNDS}    { "protocol": "freedom", "settings": {}, "tag": "direct" }
+${OUTBOUNDS}${DIRECT_OUTBOUND}    { "protocol": "freedom", "settings": {}, "tag": "direct" }
   ]
 }
 EOF
@@ -376,7 +417,7 @@ else
   echo "VLESS-to-HTTP ${APP_VERSION:-dev}: ${COUNT} links, failover=${FAILOVER_STRATEGY} (probe ${PROBE_URL} every ${PROBE_INTERVAL}), auth=${AUTH}, loglevel=${LOG_LEVEL}"
 fi
 printf '%s' "$SUMMARY"
-[ "$DIRECT_COUNT" -eq 0 ] || echo "  direct (bypasses the tunnel, uses this host's own IP): $DIRECT_COUNT rule(s)"
+[ "$DIRECT_COUNT" -eq 0 ] || echo "  direct (bypasses the tunnel, $DIRECT_VIA): $DIRECT_COUNT rule(s)"
 
 # ---- optional: print the generated config with secrets masked ----
 if [ "$PRINT_CONFIG" = 1 ]; then

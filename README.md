@@ -21,7 +21,7 @@ Designed for simplicity: paste your VLESS link into `vless.conf`, run Docker, an
 - SOCKS5 proxy inbound
 - Auto-generated `config.json`; secrets stay out of the logs (optional masked dump with `PRINT_CONFIG=1`)
 - Optional login/password for both proxies (`PROXY_USER`/`PROXY_PASS`)
-- Optional direct access to chosen sites, past the tunnel (`DIRECT`)
+- Optional access to chosen sites past the tunnel: directly (`DIRECT`) or through another proxy (`DIRECT_PROXY`)
 - Link from `vless.conf` or from an environment variable (`VLESS_LINK`)
 - Several links in `vless.conf` = automatic failover (Xray observatory + balancer, no restarts)
 - Docker healthcheck that makes a real request through the tunnel
@@ -197,6 +197,7 @@ Optional settings go into `.env` next to `docker-compose.yml` (`cp .env.example 
 | `PROXY_USER` / `PROXY_PASS` | empty | Login for both proxies (set both or neither) |
 | `VLESS_LINK` | empty | Link(s) to use instead of `vless.conf`, see "Link in an environment variable" |
 | `DIRECT` | empty | Sites and networks that bypass the tunnel, see "Direct access to chosen sites" |
+| `DIRECT_PROXY` | empty | Send the `DIRECT` sites through this proxy instead of straight out: `socks5://HOST:PORT` or `http://HOST:PORT` |
 | `LOG_LEVEL` | `warning` | `debug`, `info`, `warning`, `error`, `none`. `debug`/`info` also log every visited destination |
 | `PRINT_CONFIG` | `0` | `1` prints the generated `config.json` at startup with UUID, keys and password masked |
 | `FAILOVER_STRATEGY` | `leastPing` | With several links: `leastPing` (fastest working), `random`, `roundRobin` |
@@ -237,6 +238,18 @@ Entries are separated by commas or spaces:
   is still tunnelled, add its domain.
 - Write non-Latin domains in punycode (`xn--p1ai` for `.рф`).
 - The `PROBE_URL` host always stays in the tunnel, so the healthcheck keeps testing the tunnel.
+
+### ...through another proxy instead
+To keep the host's own address hidden from these sites, give them another proxy, e.g. a second container of
+this project (or of AmneziaWG-to-Proxy) with an exit in the right country:
+```bash
+DIRECT=geosite:category-ru,.ru
+DIRECT_PROXY=socks5://192.168.1.10:1081
+```
+- `socks5://` or `http://`, with a login if needed: `socks5://USER:PASS@HOST:PORT` (percent-encode special characters).
+- Names are resolved by that proxy. If it is down, these sites fail; they never fall back to the host's own IP.
+- `127.0.0.1` means the container itself here (except in host network mode): use the LAN address of the machine.
+- UDP needs a SOCKS5 proxy that supports it.
 
 ## 📞 UDP (Telegram calls, games, QUIC) — host network mode
 UDP works only through **SOCKS5** (HTTP proxies carry TCP only), and only in **host network mode**:

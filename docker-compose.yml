@@ -12,6 +12,7 @@ services:
     environment:
       VLESS_LINK: ${VLESS_LINK:-}
       DIRECT: ${DIRECT:-}
+      DIRECT_PROXY: ${DIRECT_PROXY:-}
       LOG_LEVEL: ${LOG_LEVEL:-warning}
       PROXY_USER: ${PROXY_USER:-}
       PROXY_PASS: ${PROXY_PASS:-}

@@ -87,6 +87,8 @@ jobs:
           check "$t&flow=xtls-rprx-vision"
           check "$t&type=xhttp&path=/x&alpn=h2&fp=firefox&vcn=example.com&pcs=$(printf 'ab%.0s' $(seq 32))"
           check "# only VLESS_LINK" -e "VLESS_LINK=$a $b" -e DIRECT=geosite:category-ru,.ru,geoip:ru,geoip:private,192.0.2.0/24
+          check "$a" -e DIRECT=.ru -e DIRECT_PROXY=socks5://192.0.2.5:1080
+          check "$a" -e DIRECT=.ru -e DIRECT_PROXY=http://u:p@192.0.2.5:3128
           # Settings that Xray is going to remove: a warning on the run, not a failure (the image still works).
           if [ -s deprecated.txt ]; then
             sed 's/^.*\[Warning\] //' deprecated.txt | sort -u | while IFS= read -r l; do
