@@ -256,7 +256,7 @@ parse_link() {
       # Xray-core removed allowInsecure; do not silently turn it into a link that cannot connect.
       case "$L_INSECURE" in
         ''|0|false) ;;
-        *) [ -n "$L_PCS$L_VCN" ] ||
+        *) [ -n "$L_PCS" ] ||
              die "link $n: allowInsecure is not supported by Xray any more; pin the certificate with pcs=SHA256 instead (see README)" ;;
       esac
       case "$L_ALPN" in *[!A-Za-z0-9/.,-]*) die "link $n: bad alpn '$L_ALPN'" ;; esac

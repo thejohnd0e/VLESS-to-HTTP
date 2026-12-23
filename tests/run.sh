@@ -240,6 +240,8 @@ expect_ok "tls: all parameters" && check "tls: all parameters" "$(jq -c "$ob.str
 
 run_entry "$T&sni=example.com&allowInsecure=1"
 expect_fail "tls: allowInsecure explains pcs" "pcs=SHA256"
+run_entry "$T&sni=example.com&allowInsecure=1&vcn=a.example.com"
+expect_fail "tls: allowInsecure with vcn only (does not trust a self-signed certificate)" "pcs=SHA256"
 run_entry "$T&sni=example.com&allowInsecure=0"
 expect_ok "tls: allowInsecure=0" && ok "tls: allowInsecure=0 is fine"
 run_entry "$T&sni=example.com&allowInsecure=1&pcs=abcd"

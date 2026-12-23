@@ -238,6 +238,8 @@ Entries are separated by commas or spaces:
   is still tunnelled, add its domain.
 - Write non-Latin domains in punycode (`xn--p1ai` for `.рф`).
 - The `PROBE_URL` host always stays in the tunnel, so the healthcheck keeps testing the tunnel.
+- `DIRECT` is a routing list, not access control: a client can claim any site name and so reach what the host can
+  reach. If you do not trust every device that can open the proxy ports, set a login.
 
 ### ...through another proxy instead
 To keep the host's own address hidden from these sites, give them another proxy, e.g. a second container of
@@ -247,6 +249,7 @@ DIRECT=geosite:category-ru,.ru
 DIRECT_PROXY=socks5://192.168.1.10:1081
 ```
 - `socks5://` or `http://`, with a login if needed: `socks5://USER:PASS@HOST:PORT` (percent-encode special characters).
+  The connection to this proxy is not encrypted, so keep it in your own network.
 - Names are resolved by that proxy. If it is down, these sites fail; they never fall back to the host's own IP.
 - `127.0.0.1` means the container itself here (except in host network mode): use the LAN address of the machine.
 - UDP needs a SOCKS5 proxy that supports it.
