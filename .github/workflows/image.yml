@@ -41,11 +41,18 @@ jobs:
 
       - name: Decide what to build
         id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vless-to-http"
 
-          xray_tag=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
+          release_json=$(mktemp)
+          trap 'rm -f "$release_json"' EXIT
+          curl -fsSL --retry 3 --retry-all-errors --retry-max-time 90 --max-time 20 \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -o "$release_json" https://api.github.com/repos/XTLS/Xray-core/releases/latest
+          xray_tag=$(jq -r .tag_name "$release_json")
           [[ $xray_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected Xray tag: $xray_tag" >&2; exit 1; }
           xv=${xray_tag#v}
 
