@@ -318,17 +318,21 @@ list of changes). CI publishes `linux/amd64` and `linux/arm64` images to `ghcr.i
 | `latest` | Newest release with the current stable Xray-core (default) |
 | `1`, `1.1` | Newest release in that line |
 | `1.1.0` | That release; while it is the newest, rebuilt with each new Xray-core and weekly (Alpine updates) |
-| `1.1.0-xray26.12.22` | That release with that core; use it to pin or roll back |
-| `26.12.22` | Newest release with that core |
+| `1.1.0-xray26.12.31` | That release with that core; use it to pin or roll back |
+| `26.12.31` | Newest release with that core |
 | `edge` | Current `master`, not a release |
 
-The newest release is rebuilt daily when a new Xray-core is out and weekly anyway; an image is published
-only after the tests pass. Update:
+GitHub Actions checks for a new stable Xray-core daily. It uses the built-in `GITHUB_TOKEN` and
+retries failed requests up to three times. You don't need to configure a token in Docker.
+If the [version check](RELEASING.md#xray-core-updates) fails, the published image stays available.
+
+CI rebuilds the newest release when a new core is available and weekly for Alpine updates.
+It publishes the image only after tests pass. To update your container:
 ```bash
 docker compose pull
 docker compose up -d
 ```
-Pin a version (or roll back) with `IMAGE_TAG` in `.env`, e.g. `IMAGE_TAG=1.1.0-xray26.12.22`, then the same
+Pin a version (or roll back) with `IMAGE_TAG` in `.env`, e.g. `IMAGE_TAG=1.1.0-xray26.12.31`, then the same
 two commands. The version is shown in the first log line (`VLESS-to-HTTP 1.1.0: ...`).
 
 `docker-compose.yml` still has `build: .`, so it builds locally when the image cannot be pulled.
